@@ -509,9 +509,14 @@ module.exports = function (RED) {
           if (confignode.closing) return; //Node was removed while connecting
           //Watchdog: the moment this connection drops, start reconnecting --
           //instead of leaving every node silently stuck on a dead transport.
-          adoptConnection(confignode, transport, () => {
+          let connection = adoptConnection(confignode, transport, () => {
             confignode.warn("Device disconnected, reconnecting");
             scheduleReconnect(confignode, 0); //A connection was established, so restart backoff from scratch
+          });
+          //Request initial config so the radio leaves STATE_SEND_NOTHING and
+          //starts emitting packets and routing ACKs in persistent mode.
+          connection.configure().catch((e) => {
+            confignode.trace("Configure failed: " + errorText(e));
           });
         },
         (e) => {
