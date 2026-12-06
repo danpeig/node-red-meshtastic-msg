@@ -14,7 +14,8 @@
     "@meshtastic/transport-http": "0.2.5",
     "@meshtastic/transport-node": "0.0.2",
     "@meshtastic/transport-node-serial": "0.0.2",
-    "import-sync": "^2.2.3"
+    "import-sync": "^2.2.3",
+    "serialport": "^13.0.0"
   },
   "engines": {
     "node": ">=24"
