@@ -13,6 +13,7 @@ const NEWER_ROUTING_ERRORS = {
 }; //Firmware 2.7 codes missing from @meshtastic/core 2.6.7
 const TransportHTTP = meshtastic_http.TransportHTTP;
 const TransportSerial = meshtastic_serial.TransportNodeSerial;
+const { SerialPort } = require("serialport"); //Opened here, see openSerialTransport()
 const TransportNode = meshtastic_tcp.TransportNode;
 
 const connectionReady = new EventEmitter(); //Notify all nodes of a successful connection
@@ -20,6 +21,7 @@ const DEFAULT_IDLE_TIMEOUT_MS = 30000; //"ondemand" policy: close after this lon
 const MAX_IDLE_TIMEOUT_MS = 86400000; //One day. Keeps the idle timer far below setTimeout's 2^31-1 ms limit
 const CONFIGURE_TIMEOUT_MS = 20000; //"ondemand" policy: give up on the config handshake after this long
 const SEND_SPACING_MS = 2500; //"ondemand" policy: the firmware rejects a text within 2 s of the previous one (RATE_LIMIT_EXCEEDED)
+const CLOSE_TIMEOUT_MS = 5000; //Longest a device node waits for its connection to close on redeploy
 let systemCrash = false; //Prevents nodes from working in case something goes seriously wrong
 const activeDeviceNodes = new Set(); //Every live DeviceNode, so the single global crash handler below can reach all of them
 
@@ -338,6 +340,19 @@ module.exports = function (RED) {
         : DEFAULT_IDLE_TIMEOUT_MS,
       MAX_IDLE_TIMEOUT_MS
     );
+    //Keepalive for persistent connections, see startKeepalive(). Device
+    //nodes saved before these settings existed get the defaults.
+    node.watchdog = config.watchdog !== false;
+    node.heartbeatIntervalMs =
+      Number(config.heartbeat_interval) >= MIN_HEARTBEAT_INTERVAL_MS
+        ? Number(config.heartbeat_interval)
+        : DEFAULT_HEARTBEAT_INTERVAL_MS;
+    node.silenceTimeoutMs = Math.max(
+      Number(config.silence_timeout) > 0
+        ? Number(config.silence_timeout)
+        : DEFAULT_SILENCE_TIMEOUT_MS,
+      2 * node.heartbeatIntervalMs
+    );
     node.inFlight = 0; //Sends started and not yet settled
     node.configureTimeoutMs = CONFIGURE_TIMEOUT_MS; //"ondemand": wait this long for the config handshake
     node.sendSpacingMs = SEND_SPACING_MS;
@@ -356,12 +371,24 @@ module.exports = function (RED) {
       node.closing = true; //Stop any in-flight or future reconnect attempts
       clearTimeout(node.reconnectTimer);
       clearTimeout(node.idleTimer);
+      clearInterval(node.watchdogTimer);
       activeDeviceNodes.delete(node);
       node.trace("Device disconnected: " + node.address);
       let connection = node.connection;
       node.connection = undefined;
-      if (connection) closeConnection(node, connection);
-      done();
+      if (!connection) return done();
+      //Wait for the port to be released, so the device node that a
+      //redeploy creates next can open it again right away. Capped, so a
+      //hanging disconnect can't block the deploy.
+      let finished = false;
+      let finish = () => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(closeTimer);
+        done();
+      };
+      let closeTimer = setTimeout(finish, CLOSE_TIMEOUT_MS);
+      closeConnection(node, connection).then(finish);
     });
   }
   RED.nodes.registerType("meshtastic-msg-device", DeviceNode);
@@ -383,13 +410,36 @@ module.exports = function (RED) {
   const RECONNECT_BASE_DELAY_MS = 1000;
   const RECONNECT_MAX_DELAY_MS = 30000;
 
+  //Opens a serial port and wraps it in the library's serial transport.
+  //Replaces TransportNodeSerial.create(): when the port fails to open (for
+  //example still held by the connection a redeploy is closing), create()
+  //calls port.close() on the never-opened port, which throws "Port is not
+  //open" from an event handler and takes down the whole Node-RED process.
+  //Here a failed open only rejects, and deviceConnect retries with backoff.
+  function openSerialTransport(path, baudRate) {
+    return new Promise((resolve, reject) => {
+      let port = new SerialPort({
+        path: path,
+        baudRate: baudRate || 115200,
+        autoOpen: false,
+      });
+      port.open((err) => {
+        if (err) {
+          reject(err);
+          return;
+        }
+        resolve(new TransportSerial(port));
+      });
+    });
+  }
+
   //Opens the mode-specific transport. Returns a Promise<Transport>.
   //Each branch only does what's specific to that mode -- the shared
   //MeshDevice wrapping, logging and retry logic live in deviceConnect.
   function openTransport(confignode) {
     switch (confignode.connectionMode) {
       case "serial":
-        return TransportSerial.create(confignode.address).then((transport) => {
+        return openSerialTransport(confignode.address).then((transport) => {
           transport.fetchInterval = confignode.fetchInterval;
           confignode.trace(
             "Device connected by serial port: " + confignode.address
@@ -472,9 +522,25 @@ module.exports = function (RED) {
   //one. Both have an async disconnect(). Never leaves a rejected Promise
   //behind: an unhandled rejection here would trip the module-wide crash
   //handler and kill every Meshtastic node.
+  //A serial port is also closed directly: MeshDevice.disconnect() first
+  //closes its toDevice stream, which never settles while the transport's
+  //own pipe holds that stream, so the library never reaches the port and
+  //it would stay open and locked (a redeploy then can't reopen it).
+  //Returns a Promise that settles once closing is done and never rejects.
   function closeConnection(confignode, connection) {
-    connection.disconnect().catch((e) => {
+    let disconnected = connection.disconnect().catch((e) => {
       confignode.trace("Disconnect failed: " + errorText(e));
+    });
+    let transport = connection.transport || connection;
+    let port = transport.port;
+    if (!(port instanceof SerialPort)) return disconnected;
+    if (transport.abortController) transport.abortController.abort();
+    return new Promise((resolve) => {
+      if (!port.isOpen) return resolve();
+      port.close((err) => {
+        if (err) confignode.trace("Serial port close failed: " + err.message);
+        resolve();
+      });
     });
   }
 
@@ -495,6 +561,43 @@ module.exports = function (RED) {
     return JSON.stringify(e);
   }
 
+  //Keepalive for persistent connections. The firmware drops a serial API
+  //client that sends nothing for 15 minutes: the port stays open but the
+  //radio goes silent, and no disconnect event is ever raised. So:
+  //1. send a heartbeat to the radio every heartbeatIntervalMs, and
+  //2. watch for incoming data; after silenceTimeoutMs without any
+  //   FromRadio packet (heartbeats are answered with queue status), drop
+  //   the connection and reconnect.
+  //Both times are set on the device node; the watchdog can be switched off.
+  const DEFAULT_HEARTBEAT_INTERVAL_MS = 60000;
+  const MIN_HEARTBEAT_INTERVAL_MS = 1000;
+  const DEFAULT_SILENCE_TIMEOUT_MS = 5 * 60000;
+  function startKeepalive(confignode, connection) {
+    clearInterval(confignode.watchdogTimer);
+    if (!confignode.watchdog) return;
+    connection.setHeartbeatInterval(confignode.heartbeatIntervalMs);
+    confignode.lastRxAt = Date.now();
+    connection.events.onFromRadio.subscribe(() => {
+      if (confignode.connection === connection) confignode.lastRxAt = Date.now();
+    });
+    confignode.watchdogTimer = setInterval(() => {
+      if (confignode.closing || confignode.connection !== connection) {
+        clearInterval(confignode.watchdogTimer);
+        return;
+      }
+      let silentMs = Date.now() - confignode.lastRxAt;
+      if (silentMs < confignode.silenceTimeoutMs) return;
+      clearInterval(confignode.watchdogTimer);
+      confignode.warn(
+        "No data from device for " + Math.round(silentMs / 1000) + "s, reconnecting"
+      );
+      confignode.connection = undefined; //Ignore this connection's own disconnect event
+      closeConnection(confignode, connection);
+      //Give the OS time to release the serial port before reopening it
+      scheduleReconnect(confignode, 1);
+    }, confignode.heartbeatIntervalMs);
+  }
+
   //Handles the persistent connection lifecycle: connect, watch for
   //disconnects, and retry with backoff. Runs until confignode.closing is set
   //(node removed or redeployed) or a system crash is flagged.
@@ -510,6 +613,7 @@ module.exports = function (RED) {
           //Watchdog: the moment this connection drops, start reconnecting --
           //instead of leaving every node silently stuck on a dead transport.
           let connection = adoptConnection(confignode, transport, () => {
+            clearInterval(confignode.watchdogTimer);
             confignode.warn("Device disconnected, reconnecting");
             scheduleReconnect(confignode, 0); //A connection was established, so restart backoff from scratch
           });
@@ -518,6 +622,7 @@ module.exports = function (RED) {
           connection.configure().catch((e) => {
             confignode.trace("Configure failed: " + errorText(e));
           });
+          startKeepalive(confignode, connection);
         },
         (e) => {
           confignode.error(
