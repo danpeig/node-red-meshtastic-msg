@@ -534,7 +534,9 @@ module.exports = function (RED) {
     let transport = connection.transport || connection;
     let port = transport.port;
     if (!(port instanceof SerialPort)) return disconnected;
-    if (transport.abortController) transport.abortController.abort();
+    //Closing the port ends the transport's streams; their errors are caught
+    //there. Aborting the transport's pipe instead leaves an unhandled
+    //rejection, which trips the module-wide crash handler.
     return new Promise((resolve) => {
       if (!port.isOpen) return resolve();
       port.close((err) => {
