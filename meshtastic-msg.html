@@ -187,6 +187,9 @@
       log_level: { value: "3", required: true },
       connection_policy: { value: "persistent", required: false },
       idle_timeout: { value: 30000, required: false },
+      watchdog: { value: true, required: false },
+      heartbeat_interval: { value: 60000, required: false },
+      silence_timeout: { value: 300000, required: false },
     },
     label: function () {
       if (this.connection_mode == "serial") return "serial: " + this.address;
@@ -230,6 +233,21 @@
         type: "num",
         types: ["num"],
       });
+      $("#node-config-input-heartbeat_interval").typedInput({
+        type: "num",
+        types: ["num"],
+      });
+      $("#node-config-input-silence_timeout").typedInput({
+        type: "num",
+        types: ["num"],
+      });
+      //Older device nodes have no watchdog setting yet: it is on for them
+      $("#node-config-input-watchdog").prop("checked", this.watchdog !== false);
+      $("#node-config-input-watchdog")
+        .on("change", function () {
+          $(".meshtastic-watchdog-row").toggle($(this).is(":checked"));
+        })
+        .trigger("change");
       $("#node-config-input-log_level").typedInput({
         types: [
           {
@@ -380,6 +398,37 @@
     <input type="text" id="node-config-input-idle_timeout" placeholder="30000" />
   </div>
   <div class="form-row">
+    <label for="node-config-input-watchdog"
+      ><i class="fa fa-heartbeat"></i> Watchdog</label
+    >
+    <input
+      type="checkbox"
+      id="node-config-input-watchdog"
+      style="display:inline-block; width:auto; vertical-align:top;"
+    />
+    <span>Heartbeat and reconnect on silence (persistent only)</span>
+  </div>
+  <div class="form-row meshtastic-watchdog-row">
+    <label for="node-config-input-heartbeat_interval"
+      ><i class="fa fa-tag"></i> Heartbeat (ms)</label
+    >
+    <input
+      type="text"
+      id="node-config-input-heartbeat_interval"
+      placeholder="60000"
+    />
+  </div>
+  <div class="form-row meshtastic-watchdog-row">
+    <label for="node-config-input-silence_timeout"
+      ><i class="fa fa-tag"></i> Silence timeout (ms)</label
+    >
+    <input
+      type="text"
+      id="node-config-input-silence_timeout"
+      placeholder="300000"
+    />
+  </div>
+  <div class="form-row">
     <label for="node-config-input-log_level"
       ><i class="fa fa-tag"></i> Log level</label
     >
@@ -496,6 +545,9 @@ The connection protocol can be HTTP, TCP or serial. Bluetooth or MQTT are not su
 - `Log level` (integer): Default is _3_. Recommended for production is _5_
 - `Connection policy`: _persistent_ (default) keeps one connection for the whole Node-RED lifetime and reconnects after every drop. _on demand_ (stored as `ondemand`, `tcp` mode only) opens the connection only for a send and closes it after `Idle timeout` with no send in flight. Sends go out at least 2.5 s apart, in order. A radio serves one API client at a time, so _on demand_ leaves the radio free for the phone app or the CLI. Receive, event, status and log nodes get data only while a connection is open.
 - `Idle timeout` (integer, ms): _on demand_ only. Default is _30000ms_. Capped at one day.
+- `Watchdog` (boolean): _persistent_ only. Default is _on_. The firmware drops a serial API client that sends nothing for 15 minutes without closing the port, so the radio silently stops delivering packets. With the watchdog on, the node sends a heartbeat to the radio and reconnects when no data arrives for the silence timeout.
+- `Heartbeat` (integer, ms): Interval between heartbeat pings. Default is _60000ms_. Must stay well below 15 minutes.
+- `Silence timeout` (integer, ms): Reconnect after this long without any data from the radio. Default is _300000ms_. Should be several heartbeat intervals.
 
 ### Log levels
 - 0: everything
