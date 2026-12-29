@@ -410,6 +410,36 @@ module.exports = function (RED) {
   const RECONNECT_BASE_DELAY_MS = 1000;
   const RECONNECT_MAX_DELAY_MS = 30000;
 
+  //Makes a transport's incoming stream end instead of fail. When the port
+  //closes or is unplugged, the library errors this stream, and MeshDevice
+  //pipes it without a catch: that unhandled rejection trips the module-wide
+  //crash handler, which also blocks the reconnect. The failure is reported as
+  //a disconnected status instead, which starts the reconnect.
+  function withoutStreamError(transport) {
+    let reader = transport.fromDevice.getReader();
+    let safeStream = new ReadableStream({
+      async pull(controller) {
+        try {
+          let { value, done } = await reader.read();
+          if (done) controller.close();
+          else controller.enqueue(value);
+        } catch (e) {
+          controller.enqueue({
+            type: "status",
+            data: {
+              status: DeviceStatusEnum.DeviceDisconnected,
+              reason: "read-error",
+            },
+          });
+          controller.close();
+        }
+      },
+      cancel: (reason) => reader.cancel(reason),
+    });
+    Object.defineProperty(transport, "fromDevice", { value: safeStream });
+    return transport;
+  }
+
   //Opens a serial port and wraps it in the library's serial transport.
   //Replaces TransportNodeSerial.create(): when the port fails to open (for
   //example still held by the connection a redeploy is closing), create()
@@ -428,7 +458,7 @@ module.exports = function (RED) {
           reject(err);
           return;
         }
-        resolve(new TransportSerial(port));
+        resolve(withoutStreamError(new TransportSerial(port)));
       });
     });
   }
@@ -534,7 +564,9 @@ module.exports = function (RED) {
     let transport = connection.transport || connection;
     let port = transport.port;
     if (!(port instanceof SerialPort)) return disconnected;
-    if (transport.abortController) transport.abortController.abort();
+    //Closing the port ends the transport's streams, see withoutStreamError().
+    //Aborting the transport's pipe instead leaves an unhandled rejection,
+    //which trips the module-wide crash handler.
     return new Promise((resolve) => {
       if (!port.isOpen) return resolve();
       port.close((err) => {
